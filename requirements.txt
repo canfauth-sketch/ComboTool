@@ -1,0 +1,8 @@
+streamlit>=1.30.0
+streamlit-searchbox>=0.1.24
+scrython>=2.0.0
+moviepy>=1.0.3
+Pillow>=10.0.0
+requests>=2.31.0
+numpy>=1.24.0
+cairosvg>=2.7.0

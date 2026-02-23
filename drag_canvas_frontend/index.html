@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: transparent; overflow: hidden; }
+  #wrapper { width: 100%; position: relative; overflow: hidden; }
+  #canvas {
+    position: relative; background: #14141e; background-size: cover; background-position: center;
+    overflow: hidden; transform-origin: top left; border-radius: 6px;
+  }
+  .card {
+    position: absolute; cursor: grab; user-select: none; border-radius: 8px;
+    overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.5); transition: box-shadow 0.15s;
+  }
+  .card:hover { box-shadow: 0 4px 16px rgba(78,205,196,0.4); }
+  .card.selected { outline: 2.5px solid #4ECDC4; outline-offset: 1px; z-index: 50; }
+  .card.dragging { cursor: grabbing; box-shadow: 0 8px 24px rgba(78,205,196,0.8); z-index: 1000; opacity: 0.88; }
+  .card img { width: 100%; height: 100%; display: block; pointer-events: none; border-radius: 8px; }
+  .card-inner { position: relative; width: 100%; height: 100%; transform-origin: center center; }
+  .rotation-handle {
+    position: absolute; left: 50%; top: -18px; width: 16px; height: 16px;
+    margin-left: -8px; border-radius: 50%; background: #4ECDC4; cursor: grab;
+    border: 2px solid #fff; z-index: 10; pointer-events: auto;
+    box-shadow: 0 1px 4px rgba(0,0,0,0.4);
+  }
+  .rotation-handle:hover { background: #5ee; }
+  .rotation-handle:active { cursor: grabbing; }
+</style>
+</head>
+<body>
+<div id="wrapper"><div id="canvas"></div></div>
+<script>
+  function sendMsg(type, data) {
+    window.parent.postMessage(Object.assign({isStreamlitMessage: true, type}, data), "*");
+  }
+  var setFrameHeight = function(h) { sendMsg("streamlit:setFrameHeight", {height: h}); };
+  var setComponentValue = function(v) { sendMsg("streamlit:setComponentValue", {value: v}); };
+
+  var cards = [], canvasW = 540, canvasH = 960, scale = 1, maxDisplayH = 0, dragState = null, rotateState = null, selectedId = null;
+  var lastPositionEmit = 0, lastMovedPos = null, touchEndTime = 0;
+  var lastRotatedIndex = -1, lastRotatedTime = 0;
+
+  function updateScale() {
+    var avail = document.getElementById("wrapper").clientWidth;
+    scale = Math.min(1, Math.max(0.1, avail / canvasW));
+    if (maxDisplayH > 0 && canvasH * scale > maxDisplayH) {
+      scale = Math.min(scale, Math.max(0.1, maxDisplayH / canvasH));
+    }
+    var c = document.getElementById("canvas");
+    c.style.width = canvasW + "px"; c.style.height = canvasH + "px";
+    c.style.transform = "scale(" + scale + ")";
+    var dh = Math.ceil(canvasH * scale);
+    document.getElementById("wrapper").style.height = dh + "px";
+    setFrameHeight(dh + 4);
+  }
+
+  function renderCards() {
+    var c = document.getElementById("canvas"); c.innerHTML = "";
+    cards.forEach(function(card, i) {
+      var rot = typeof card.rotation === "number" ? card.rotation : 0;
+      var el = document.createElement("div");
+      el.className = "card" + (card.id === selectedId ? " selected" : "");
+      el.style.left = card.x + "px"; el.style.top = card.y + "px";
+      el.style.width = card.width + "px"; el.style.height = card.height + "px";
+      el.style.transformOrigin = "center center";
+      el.style.transform = "rotate(" + rot + "deg)";
+      el.dataset.index = i;
+      var inner = document.createElement("div");
+      inner.className = "card-inner";
+      var img = document.createElement("img"); img.src = card.image_b64; img.draggable = false;
+      inner.appendChild(img);
+      el.appendChild(inner);
+      var handle = document.createElement("div");
+      handle.className = "rotation-handle";
+      handle.dataset.index = i;
+      if (card.id === selectedId) {
+        handle.style.display = "";
+        handle.addEventListener("mousedown", startRotate);
+        handle.addEventListener("touchstart", startRotate, {passive: false});
+      } else {
+        handle.style.display = "none";
+      }
+      el.appendChild(handle);
+      inner.addEventListener("mousedown", startDrag);
+      inner.addEventListener("touchstart", startDrag, {passive: false});
+      c.appendChild(el);
+    });
+  }
+
+  function clientPos(e) {
+    if (e.touches && e.touches.length) return { x: e.touches[0].clientX, y: e.touches[0].clientY };
+    if (e.changedTouches && e.changedTouches.length) return { x: e.changedTouches[0].clientX, y: e.changedTouches[0].clientY };
+    return { x: e.clientX, y: e.clientY };
+  }
+
+  function startRotate(e) {
+    e.preventDefault(); e.stopPropagation();
+    if (!e.touches && (Date.now() - touchEndTime) < 400) return;
+    var idx = parseInt(e.currentTarget.dataset.index, 10);
+    if (isNaN(idx) || idx < 0 || idx >= cards.length) return;
+    var rect = document.getElementById("canvas").getBoundingClientRect();
+    var card = cards[idx];
+    var cx = card.x + card.width / 2;
+    var cy = card.y + card.height / 2;
+    var screenCx = rect.left + (cx / canvasW) * rect.width;
+    var screenCy = rect.top + (cy / canvasH) * rect.height;
+    var pt = clientPos(e);
+    var startAngle = Math.atan2(pt.y - screenCy, pt.x - screenCx);
+    var startRotation = typeof card.rotation === "number" ? card.rotation : 0;
+    rotateState = {
+      i: idx, rectLeft: rect.left, rectTop: rect.top, rectW: rect.width, rectH: rect.height,
+      canvasCx: cx, canvasCy: cy, startAngle: startAngle, startRotation: startRotation, rotated: false
+    };
+    document.addEventListener("mousemove", onRotateMove);
+    document.addEventListener("mouseup", endRotate);
+    document.addEventListener("touchmove", onRotateMove, {passive: false});
+    document.addEventListener("touchend", endRotate);
+  }
+
+  function onRotateMove(e) {
+    if (!rotateState) return;
+    e.preventDefault();
+    var r = rotateState;
+    var pt = clientPos(e);
+    var screenCx = r.rectLeft + (r.canvasCx / canvasW) * r.rectW;
+    var screenCy = r.rectTop + (r.canvasCy / canvasH) * r.rectH;
+    var angle = Math.atan2(pt.y - screenCy, pt.x - screenCx);
+    var deltaDeg = (angle - r.startAngle) * (180 / Math.PI);
+    var newRot = r.startRotation + deltaDeg;
+    while (newRot > 180) newRot -= 360;
+    while (newRot < -180) newRot += 360;
+    if (Math.abs(newRot - (typeof cards[r.i].rotation === "number" ? cards[r.i].rotation : 0)) > 2) rotateState.rotated = true;
+    cards[r.i].rotation = Math.round(newRot * 10) / 10;
+    renderCards();
+  }
+
+  function endRotate(e) {
+    if (!rotateState) return;
+    var r = rotateState;
+    var card = cards[r.i];
+    lastRotatedIndex = r.i;
+    lastRotatedTime = Date.now();
+    selectedId = card.id;
+    rotateState = null;
+    document.removeEventListener("mousemove", onRotateMove);
+    document.removeEventListener("mouseup", endRotate);
+    document.removeEventListener("touchmove", onRotateMove);
+    document.removeEventListener("touchend", endRotate);
+    if (e && e.type === "touchend") touchEndTime = Date.now();
+    var changed = r.rotated ? { id: card.id, x: card.x, y: card.y, rotation: card.rotation } : null;
+    renderCards();
+    emit(changed);
+  }
+
+  function startDrag(e) {
+    e.preventDefault(); e.stopPropagation();
+    if (!e.touches && (Date.now() - touchEndTime) < 400) return;
+    var pt = e.touches ? e.touches[0] : e;
+    var cardEl = e.currentTarget.closest ? e.currentTarget.closest(".card") : e.currentTarget.parentElement;
+    var idx = parseInt(cardEl.dataset.index, 10);
+    if (isNaN(idx) || idx < 0 || idx >= cards.length) return;
+    if (idx === lastRotatedIndex && (Date.now() - lastRotatedTime) < 300) return;
+    var rect = document.getElementById("canvas").getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    cardEl.classList.add("dragging");
+    dragState = {
+      el: cardEl, i: idx,
+      rectLeft: rect.left, rectTop: rect.top,
+      rectW: rect.width, rectH: rect.height,
+      startCanvasX: (pt.clientX - rect.left) * canvasW / rect.width,
+      startCanvasY: (pt.clientY - rect.top) * canvasH / rect.height,
+      ox: cards[idx].x, oy: cards[idx].y,
+      moved: false
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", endDrag);
+    document.addEventListener("touchmove", onMove, {passive: false});
+    document.addEventListener("touchend", endDrag);
+  }
+
+  function aabbBounds(card) {
+    var w = card.width, h = card.height;
+    var rot = typeof card.rotation === "number" ? card.rotation : 0;
+    var rad = rot * Math.PI / 180;
+    var cos = Math.abs(Math.cos(rad)), sin = Math.abs(Math.sin(rad));
+    var aabbW = w * cos + h * sin;
+    var aabbH = w * sin + h * cos;
+    var minX = (aabbW - w) / 2;
+    var maxX = canvasW - (aabbW + w) / 2;
+    var minY = (aabbH - h) / 2;
+    var maxY = canvasH - (aabbH + h) / 2;
+    return { minX: minX, maxX: maxX, minY: minY, maxY: maxY };
+  }
+
+  function onMove(e) {
+    if (!dragState) return;
+    e.preventDefault();
+    var pt = e.touches ? e.touches[0] : e;
+    var r = dragState;
+    var currCanvasX = (pt.clientX - r.rectLeft) * canvasW / r.rectW;
+    var currCanvasY = (pt.clientY - r.rectTop) * canvasH / r.rectH;
+    var dx = currCanvasX - r.startCanvasX;
+    var dy = currCanvasY - r.startCanvasY;
+    if (Math.abs(dx) > 5 || Math.abs(dy) > 5) r.moved = true;
+    var card = cards[r.i];
+    var b = aabbBounds(card);
+    var nx = Math.round(Math.max(b.minX, Math.min(b.maxX, r.ox + dx)));
+    var ny = Math.round(Math.max(b.minY, Math.min(b.maxY, r.oy + dy)));
+    r.el.style.left = nx + "px";
+    r.el.style.top = ny + "px";
+  }
+
+  function endDrag(e) {
+    if (!dragState) return;
+    var r = dragState;
+    r.el.classList.remove("dragging");
+    var movedCard = null;
+    if (r.moved) {
+      var nx = parseInt(r.el.style.left, 10);
+      var ny = parseInt(r.el.style.top, 10);
+      if (!isNaN(nx) && !isNaN(ny)) {
+        cards[r.i].x = nx;
+        cards[r.i].y = ny;
+        movedCard = { id: cards[r.i].id, x: nx, y: ny };
+      }
+    }
+    selectedId = cards[r.i].id;
+    var rot = typeof cards[r.i].rotation === "number" ? cards[r.i].rotation : 0;
+    dragState = null;
+    document.removeEventListener("mousemove", onMove);
+    document.removeEventListener("mouseup", endDrag);
+    document.removeEventListener("touchmove", onMove);
+    document.removeEventListener("touchend", endDrag);
+    if (e && e.type === "touchend") touchEndTime = Date.now();
+    renderCards();
+    if (movedCard) movedCard.rotation = rot;
+    emit(movedCard);
+  }
+
+  function emit(changedItem) {
+    var payload = { selected: selectedId };
+    if (changedItem) {
+      if (typeof changedItem.rotation === "undefined") {
+        var c = cards.find(function(x) { return x.id === changedItem.id; });
+        if (c) changedItem.rotation = typeof c.rotation === "number" ? c.rotation : 0;
+      }
+      payload.positions = [changedItem];
+      lastPositionEmit = Date.now();
+      lastMovedPos = { id: changedItem.id, x: changedItem.x, y: changedItem.y, rotation: changedItem.rotation };
+    }
+    setComponentValue(payload);
+  }
+
+  document.getElementById("canvas").addEventListener("mousedown", function(e) {
+    if (e.target.closest(".card")) return;
+    selectedId = null; renderCards(); emit(false);
+  });
+
+  function applyBackground(b64) {
+    var c = document.getElementById("canvas");
+    if (b64) {
+      c.style.backgroundImage = "url(" + b64 + ")";
+      c.style.backgroundColor = "transparent";
+    } else {
+      c.style.backgroundImage = "none";
+      c.style.backgroundColor = "#14141e";
+    }
+  }
+
+  window.addEventListener("message", function(ev) {
+    if (ev.data.type !== "streamlit:render" || dragState || rotateState) return;
+    var args = ev.data.args || {};
+    cards = args.cards || [];
+    canvasW = args.canvas_width || 540; canvasH = args.canvas_height || 960;
+    maxDisplayH = args.max_display_height || 0;
+    applyBackground(args.background_b64 || null);
+    selectedId = args.selected_id || null;
+    cards.forEach(function(c) { if (typeof c.rotation === "undefined") c.rotation = 0; });
+    if (lastMovedPos && (Date.now() - lastPositionEmit) < 250) {
+      var c = cards.find(function(x) { return x.id === lastMovedPos.id; });
+      if (c) {
+        c.x = lastMovedPos.x;
+        c.y = lastMovedPos.y;
+        if (typeof lastMovedPos.rotation === "number") c.rotation = lastMovedPos.rotation;
+      }
+      lastMovedPos = null;
+    }
+    renderCards(); updateScale();
+  });
+  window.addEventListener("resize", function() {
+    if (dragState) return;
+    updateScale();
+  });
+  sendMsg("streamlit:componentReady", {apiVersion: 1});
+</script>
+</body>
+</html>

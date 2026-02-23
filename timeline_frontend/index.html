@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: transparent; overflow: hidden; font-family: system-ui, -apple-system, sans-serif; }
+  #timeline { background: #1a1a2e; border-radius: 6px; overflow: hidden; user-select: none; position: relative; }
+  #ruler {
+    position: relative; height: 28px; background: #16213e;
+    border-bottom: 1px solid #333; cursor: pointer;
+  }
+  .ruler-mark { position: absolute; top: 0; width: 1px; height: 100%; background: #444; }
+  .ruler-mark.minor { height: 40%; bottom: 0; top: auto; opacity: 0.4; }
+  .ruler-label { position: absolute; top: 5px; font-size: 10px; color: #778; transform: translateX(-50%); }
+  #tracks { position: relative; }
+  .track { position: relative; height: 28px; border-bottom: 1px solid #252540; display: flex; align-items: center; }
+  .track-label {
+    width: 80px; min-width: 80px; padding: 0 8px; font-size: 11px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: right;
+  }
+  .track-area { position: relative; flex: 1; height: 100%; }
+  .bar {
+    position: absolute; top: 3px; height: 22px; border-radius: 5px; cursor: grab;
+    display: flex; align-items: center; overflow: hidden; min-width: 20px;
+    transition: filter 0.1s;
+  }
+  .bar:hover { filter: brightness(1.15); }
+  .bar.dragging { cursor: grabbing; opacity: 0.8; z-index: 5; }
+  .bar.selected { outline: 2px solid #4ECDC4; outline-offset: 1px; z-index: 4; }
+  .bar-label {
+    pointer-events: none; padding: 0 12px; font-size: 10px; font-weight: 700;
+    color: #fff; text-shadow: 0 1px 3px rgba(0,0,0,0.6);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .handle {
+    position: absolute; top: 0; width: 10px; height: 100%; cursor: ew-resize; z-index: 3;
+  }
+  .handle:hover, .handle.active { background: rgba(255,255,255,0.25); }
+  .handle-left { left: 0; border-radius: 5px 0 0 5px; }
+  .handle-right { right: 0; border-radius: 0 5px 5px 0; }
+  #playhead {
+    position: absolute; top: 0; width: 2px; background: #e74c3c;
+    z-index: 10; pointer-events: none;
+  }
+  #playhead-knob {
+    position: absolute; top: 18px; left: -5px; width: 10px; height: 10px;
+    background: #e74c3c; border-radius: 50% 50% 50% 0; transform: rotate(-45deg);
+  }
+</style>
+</head>
+<body>
+<div id="timeline">
+  <div id="ruler"></div>
+  <div id="tracks"></div>
+  <div id="playhead"><div id="playhead-knob"></div></div>
+</div>
+<script>
+  function sendMsg(type, data) {
+    window.parent.postMessage(Object.assign({isStreamlitMessage: true, type}, data), "*");
+  }
+  const setFrameHeight = h => sendMsg("streamlit:setFrameHeight", {height: h});
+  const setComponentValue = v => sendMsg("streamlit:setComponentValue", {value: v});
+
+  const LABEL_W = 80, MIN_DUR = 0.3;
+  let cards = [], maxTime = 10, pxPerSec = 50, playhead = 0, selectedId = null, dragState = null;
+  let lastPositionEmit = 0, lastChangedCard = null, touchEndTime = 0;
+
+  function trackWidth() { return Math.max(100, document.getElementById("timeline").clientWidth - LABEL_W); }
+  function timeToPx(t) { return t * pxPerSec; }
+  function pxToTime(px) { return Math.round(Math.max(0, Math.min(maxTime, px / pxPerSec)) * 10) / 10; }
+
+  function fullRender(args) {
+    cards = args.cards || [];
+    maxTime = Math.max(0.5, args.max_time || 10);
+    selectedId = args.selected_id || null;
+    playhead = args.playhead || 0;
+    var tw = trackWidth();
+    pxPerSec = (tw > 0 && maxTime > 0) ? tw / maxTime : 50;
+    drawRuler(); drawTracks(); drawPlayhead();
+    var h = 28 + Math.max(1, cards.length) * 28 + 2;
+    setFrameHeight(h + 4);
+  }
+
+  function drawRuler() {
+    var r = document.getElementById("ruler");
+    r.innerHTML = "";
+    r.style.paddingLeft = LABEL_W + "px";
+    var step = maxTime <= 8 ? 1 : maxTime <= 20 ? 2 : 5;
+    for (var t = 0; t <= maxTime; t += step) {
+      var x = timeToPx(t);
+      var m = document.createElement("div"); m.className = "ruler-mark"; m.style.left = x + "px"; r.appendChild(m);
+      var l = document.createElement("div"); l.className = "ruler-label"; l.style.left = x + "px"; l.textContent = t + "s"; r.appendChild(l);
+    }
+    for (var t2 = step / 2; t2 < maxTime; t2 += step) {
+      var m2 = document.createElement("div"); m2.className = "ruler-mark minor"; m2.style.left = timeToPx(t2) + "px"; r.appendChild(m2);
+    }
+    r.onclick = function(e) {
+      var x = e.clientX - r.getBoundingClientRect().left - LABEL_W;
+      if (x < 0) return;
+      playhead = pxToTime(x); drawPlayhead(); emit();
+    };
+  }
+
+  function drawTracks() {
+    var t = document.getElementById("tracks"); t.innerHTML = "";
+    cards.forEach(function(card, i) {
+      var track = document.createElement("div"); track.className = "track";
+      var lbl = document.createElement("div"); lbl.className = "track-label"; lbl.style.color = card.color || "#aaa"; lbl.textContent = card.name;
+      track.appendChild(lbl);
+      var area = document.createElement("div"); area.className = "track-area";
+      var bar = document.createElement("div"); bar.className = "bar" + (card.id === selectedId ? " selected" : "");
+      bar.style.left = timeToPx(card.start) + "px";
+      bar.style.width = Math.max(20, timeToPx(card.end - card.start)) + "px";
+      bar.style.background = (card.color || "#555") + "cc";
+      bar.dataset.index = i;
+
+      var hl = document.createElement("div"); hl.className = "handle handle-left";
+      var hr = document.createElement("div"); hr.className = "handle handle-right";
+      var bl = document.createElement("span"); bl.className = "bar-label"; bl.textContent = card.name;
+      bar.appendChild(hl); bar.appendChild(hr); bar.appendChild(bl);
+
+      var startResizeLeft = function(e) { e.preventDefault(); startResize(e, i, "left"); };
+      var startResizeRight = function(e) { e.preventDefault(); startResize(e, i, "right"); };
+      var startDrag = function(e) { e.preventDefault(); startBarDrag(e, i); };
+      hl.addEventListener("mousedown", startResizeLeft);
+      hl.addEventListener("touchstart", startResizeLeft, {passive: false});
+      hr.addEventListener("mousedown", startResizeRight);
+      hr.addEventListener("touchstart", startResizeRight, {passive: false});
+      bar.addEventListener("mousedown", startDrag);
+      bar.addEventListener("touchstart", startDrag, {passive: false});
+
+      area.appendChild(bar); track.appendChild(area); t.appendChild(track);
+    });
+  }
+
+  function drawPlayhead() {
+    var ph = document.getElementById("playhead");
+    ph.style.left = (LABEL_W + timeToPx(playhead)) + "px";
+    ph.style.height = (28 + cards.length * 28) + "px";
+  }
+
+  function clientX(e) {
+    if (e.touches && e.touches.length) return e.touches[0].clientX;
+    if (e.changedTouches && e.changedTouches.length) return e.changedTouches[0].clientX;
+    return e.clientX;
+  }
+
+  function startBarDrag(e, i) {
+    if (e.target.closest(".handle")) return;
+    if (!e.touches && (Date.now() - touchEndTime) < 400) return;
+    e.preventDefault();
+    var c = cards[i];
+    var sx = clientX(e);
+    dragState = { type: "move", i: i, sx: sx, origStart: c.start, origEnd: c.end, dur: c.end - c.start, moved: false };
+    document.addEventListener("mousemove", onDrag); document.addEventListener("mouseup", endDrag);
+    document.addEventListener("touchmove", onDrag, {passive: false}); document.addEventListener("touchend", endDrag);
+  }
+
+  function startResize(e, i, side) {
+    if (!e.touches && (Date.now() - touchEndTime) < 400) return;
+    e.preventDefault(); e.stopPropagation();
+    var c = cards[i];
+    var sx = clientX(e);
+    dragState = { type: "resize", i: i, side: side, sx: sx, origStart: c.start, origEnd: c.end, moved: false };
+    document.addEventListener("mousemove", onDrag); document.addEventListener("mouseup", endDrag);
+    document.addEventListener("touchmove", onDrag, {passive: false}); document.addEventListener("touchend", endDrag);
+  }
+
+  function onDrag(e) {
+    if (!dragState || !pxPerSec) return;
+    e.preventDefault();
+    var cx = clientX(e);
+    var dt = (cx - dragState.sx) / pxPerSec;
+    if (Math.abs(cx - dragState.sx) > 5) dragState.moved = true;
+    var c = cards[dragState.i];
+    if (dragState.type === "move") {
+      var ns = Math.max(0, dragState.origStart + dt);
+      var ne = ns + dragState.dur;
+      if (ne > maxTime) { ne = maxTime; ns = ne - dragState.dur; }
+      c.start = Math.round(ns * 10) / 10;
+      c.end = Math.round(ne * 10) / 10;
+    } else if (dragState.side === "left") {
+      c.start = Math.round(Math.min(c.end - MIN_DUR, Math.max(0, dragState.origStart + dt)) * 10) / 10;
+    } else {
+      c.end = Math.round(Math.max(c.start + MIN_DUR, Math.min(maxTime, dragState.origEnd + dt)) * 10) / 10;
+    }
+    drawTracks(); drawPlayhead();
+  }
+
+  function endDrag(e) {
+    if (!dragState) return;
+    var changedCard = null;
+    if (dragState.moved) {
+      var c = cards[dragState.i];
+      changedCard = { id: c.id, start: c.start, end: c.end };
+    } else {
+      selectedId = cards[dragState.i].id;
+    }
+    dragState = null;
+    document.removeEventListener("mousemove", onDrag); document.removeEventListener("mouseup", endDrag);
+    document.removeEventListener("touchmove", onDrag); document.removeEventListener("touchend", endDrag);
+    if (e && e.type === "touchend") touchEndTime = Date.now();
+    drawTracks();
+    emit(changedCard);
+  }
+
+  function emit(changedCard) {
+    var payload = { playhead: playhead, selected: selectedId };
+    if (changedCard) {
+      payload.cards = [changedCard];
+      lastPositionEmit = Date.now();
+      lastChangedCard = { id: changedCard.id, start: changedCard.start, end: changedCard.end };
+    } else {
+      payload.cards = [];
+    }
+    setComponentValue(payload);
+  }
+
+  window.addEventListener("message", function(ev) {
+    if (ev.data.type !== "streamlit:render" || dragState) return;
+    if (lastChangedCard && (Date.now() - lastPositionEmit) < 300) {
+      return;
+    }
+    lastChangedCard = null;
+    var args = ev.data.args || {};
+    fullRender(args);
+  });
+  window.addEventListener("resize", function() {
+    if (dragState) return;
+    var tw = trackWidth();
+    pxPerSec = (tw > 0 && maxTime > 0) ? tw / maxTime : 50;
+    drawRuler(); drawTracks(); drawPlayhead();
+  });
+  sendMsg("streamlit:componentReady", {apiVersion: 1});
+</script>
+</body>
+</html>

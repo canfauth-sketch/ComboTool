@@ -1,0 +1,34 @@
+# Python
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.Python
+*.so
+.eggs/
+*.egg-info/
+*.egg
+
+# Streamlit
+.streamlit/
+
+# Projekt-spezifisch: gerenderte Videos (können neu erzeugt werden)
+previews/
+output.mp4
+preview.mp4
+
+# IDE / Editor
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Cursor (optional – auskommentieren wenn du Pläne/Agent-Infos versionieren willst)
+.cursor/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
